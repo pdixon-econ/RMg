@@ -1,29 +1,20 @@
 # =====================================================================
-# 
-# RMg vs PCR decision tree: PSA and uncertainty analysis
-# across three reference standard / reporting scenarios
+# RMg vs PCR decision tree: probabilistic sensitivity and uncertainty analysis
+# Refactored and extensively optimised by Claude Opus 5, December 2026
 #
-#
-# INPUTS  (same directory as script):
+# INPUTS (same directory as this script):
 #   params.csv              Scenario 1, RMg accuracy against culture alone
-#   params_adjudicated.csv  Scenario 2, after confirmatory testing of
-#                           culture-discordant detections
-#   params_service.csv      Scenario 3, embedded service, LRT bacteria
-#
-#Extensively refactored using Claude Opus 5.5 in October 2026
+#   params_adjudicated.csv  Scenario 2, after confirmatory testing of discordant RMg results
+#   params_service.csv      Scenario 3, embedded service / abundance-threshold accuracy
 
 # =====================================================================
-
-suppressMessages(library(mgcv))
-
-# Pin the generator so a given seed reproduces these draws under future R
 
 RNGkind(kind = "Mersenne-Twister", normal.kind = "Inversion",
         sample.kind = "Rejection")
 
-DIR        <- "."          # folder holding the three params CSVs
-N_PATIENTS <- 10000        # patients simulated per iteration
-N_ITER     <- 10000        # probabilistic iterations
+DIR        <- "."
+N_PATIENTS <- 10000
+N_ITER     <- 10000
 SEED       <- 2026
 
 SCENARIOS <- c(culture     = "params.csv",
@@ -32,67 +23,102 @@ SCENARIOS <- c(culture     = "params.csv",
 
 DIRICHLET_ROWS <- c("RMg_antimicrobial_escalation", "RMg_antimicrobial_deescalation",
                     "RMg_prevent_escalation", "RMg_no_impact")
-
 PCR_ABX <- c("PCR_antimicrobial_escalation", "PCR_antimicrobial_deescalation",
              "PCR_results_directed_therapy")
-
-# ---------------------------------------------------------------- helpers
-
-rdirichlet1 <- function(alpha) {
-  x <- numeric(length(alpha))
-  for (j in seq_along(alpha)) x[j] <- rgamma(1, shape = alpha[j], rate = 1)
-  x / sum(x)
-}
 
 expected_diag_counts <- function(N, p, sens, spec)
   c(TP = N * p * sens, FN = N * p * (1 - sens),
     FP = N * (1 - p) * (1 - spec), TN = N * (1 - p) * spec)
 
-# One probabilistic run. 
-run_psa <- function(param_df, N = N_PATIENTS, n_iter = N_ITER, seed = SEED) {
-  set.seed(seed)
-  samp <- param_df[!param_df$parameter %in% DIRICHLET_ROWS, ]
-  rmg_alpha <- sapply(DIRICHLET_ROWS,
-                      function(k) as.numeric(param_df$alpha[param_df$parameter == k]))
+rdirichlet1 <- function(alpha) {
+  x <- rgamma(length(alpha), shape = alpha, rate = 1)
+  x / sum(x)
+}
 
-  pars   <- matrix(NA_real_, n_iter, nrow(samp), dimnames = list(NULL, samp$parameter))
-  diag_r <- matrix(NA_real_, n_iter, 4, dimnames = list(NULL, c("TP", "FN", "FP", "TN")))
-  diag_p <- diag_r
-  abx_r  <- matrix(NA_real_, n_iter, 4, dimnames = list(NULL, names(rmg_alpha)))
-  abx_p  <- matrix(NA_real_, n_iter, 3,
-                   dimnames = list(NULL, c("esc", "deesc", "results_directed")))
-
-  probs <- function(p, se, sp) c(p * se, p * (1 - se), (1 - p) * (1 - sp), (1 - p) * sp)
-
-  for (i in seq_len(n_iter)) {
-    v <- numeric(nrow(samp))
-    for (j in seq_len(nrow(samp)))
-      v[j] <- rbeta(1, as.numeric(samp$alpha[j]), as.numeric(samp$beta[j]))
-    names(v) <- samp$parameter
-    pars[i, ] <- v
-
-    q <- probs(v[["prevalence_p"]], v[["RMg_sensitivity"]], v[["RMg_specificity"]])
-    diag_r[i, ] <- rmultinom(1, N, q / sum(q))
-    q <- probs(v[["prevalence_p"]], v[["PCR_sensitivity"]], v[["PCR_specificity"]])
-    diag_p[i, ] <- rmultinom(1, N, q / sum(q))
-
-    abx_r[i, ] <- rmultinom(1, N, rdirichlet1(rmg_alpha))
-    for (k in seq_along(PCR_ABX)) abx_p[i, k] <- rbinom(1, N, v[[PCR_ABX[k]]])
+validate_params <- function(param_df, scenario_name) {
+  required <- c("parameter", "base_value", "distribution", "alpha", "beta", "notes")
+  if (!all(required %in% names(param_df)))
+    stop("Missing required columns in input for scenario: ", scenario_name)
+  if (anyDuplicated(param_df$parameter))
+    stop("Duplicate parameter names in scenario: ", scenario_name)
+  needed <- c("prevalence_p", "RMg_sensitivity", "RMg_specificity",
+              "PCR_sensitivity", "PCR_specificity", DIRICHLET_ROWS, PCR_ABX)
+  missing <- setdiff(needed, param_df$parameter)
+  if (length(missing)) stop("Missing parameters in ", scenario_name, ": ",
+                            paste(missing, collapse = ", "))
+  numeric_cols <- c("base_value", "alpha")
+  for (nm in numeric_cols) {
+    vals <- suppressWarnings(as.numeric(param_df[[nm]]))
+    if (any(!is.finite(vals[param_df$parameter %in% needed])))
+      stop("Non-numeric or missing ", nm, " values in ", scenario_name)
   }
+  invisible(TRUE)
+}
+
+# One PSA run. Parameter streams are parameter-specific so common parameters
+# (including prescribing outcomes) use common random numbers across scenarios.
+run_psa <- function(param_df, N = N_PATIENTS, n_iter = N_ITER, seed = SEED) {
+  samp <- param_df[!param_df$parameter %in% DIRICHLET_ROWS, , drop = FALSE]
+  pars <- matrix(NA_real_, n_iter, nrow(samp),
+                 dimnames = list(NULL, samp$parameter))
+
+  for (j in seq_len(nrow(samp))) {
+    set.seed(seed + 1000L * j)
+    pars[, j] <- rbeta(n_iter, shape1 = as.numeric(samp$alpha[j]),
+                       shape2 = as.numeric(samp$beta[j]))
+  }
+
+  diag_r <- matrix(NA_real_, n_iter, 4,
+                   dimnames = list(NULL, c("TP", "FN", "FP", "TN")))
+  diag_p <- diag_r
+  exp_r <- diag_r
+  exp_p <- diag_r
+
+  # Patient-level simulation (used for PSA outcome intervals).
+  set.seed(seed + 500000L)
+  for (i in seq_len(n_iter)) {
+    p   <- pars[i, "prevalence_p"]
+    rse <- pars[i, "RMg_sensitivity"]
+    rsp <- pars[i, "RMg_specificity"]
+    pse <- pars[i, "PCR_sensitivity"]
+    psp <- pars[i, "PCR_specificity"]
+    qr <- expected_diag_counts(1, p, rse, rsp)
+    qp <- expected_diag_counts(1, p, pse, psp)
+    diag_r[i, ] <- as.vector(rmultinom(1, N, qr / sum(qr)))
+    diag_p[i, ] <- as.vector(rmultinom(1, N, qp / sum(qp)))
+    exp_r[i, ] <- expected_diag_counts(N, p, rse, rsp)
+    exp_p[i, ] <- expected_diag_counts(N, p, pse, psp)
+  }
+
+  # Independent stream for downstream prescribing outcomes. The prescribing
+  # evidence is unchanged across diagnostic reference-standard scenarios.
+  rmg_alpha <- sapply(DIRICHLET_ROWS, function(k)
+    as.numeric(param_df$alpha[param_df$parameter == k]))
+  abx_r <- matrix(NA_real_, n_iter, length(rmg_alpha),
+                  dimnames = list(NULL, names(rmg_alpha)))
+  abx_p <- matrix(NA_real_, n_iter, length(PCR_ABX),
+                  dimnames = list(NULL, c("esc", "deesc", "results_directed")))
+  set.seed(seed + 900000L)
+  for (i in seq_len(n_iter)) {
+    abx_r[i, ] <- as.vector(rmultinom(1, N, rdirichlet1(rmg_alpha)))
+    for (k in seq_along(PCR_ABX)) {
+      par_name <- PCR_ABX[k]
+      v <- pars[i, par_name]
+      abx_p[i, k] <- rbinom(1, N, v)
+    }
+  }
+
   list(params = pars, diag_RMg = diag_r, diag_PCR = diag_p,
+       expected_RMg = exp_r, expected_PCR = exp_p,
        abx_RMg = abx_r, abx_PCR = abx_p)
 }
 
-# R-squared of a single-parameter GAM, falling back to linear regression
-r2_single <- function(y, x) {
-  d <- data.frame(y = y, x = x)
-  f <- tryCatch(mgcv::gam(y ~ s(x, k = 5), data = d), error = function(e) NULL)
-  if (is.null(f)) summary(lm(y ~ x, data = d))$r.squared else summary(f)$r.sq
-}
+# Single-parameter linear regression metamodel R-squared (Jalal et al. 2013).
 
-# Variance decomposition and the SD reduction implied by fixing a parameter
+r2_single <- function(y, x) summary(lm(y ~ x))$r.squared
+
 decompose <- function(psa, outcome, arm, min_r2 = 0.01) {
-  y <- psa[[paste0("diag_", arm)]][, outcome]
+  y <- psa[[paste0("expected_", arm)]][, outcome]
   out <- NULL
   for (p in colnames(psa$params)) {
     x <- psa$params[, p]
@@ -105,65 +131,66 @@ decompose <- function(psa, outcome, arm, min_r2 = 0.01) {
       sd_reduction = round(sd(y) - sqrt(max(0, (1 - v) * var(y))), 1),
       total_sd = round(sd(y)), row.names = NULL))
   }
-  out[order(-out$pct_variance), ]
+  out[order(-out$pct_variance), , drop = FALSE]
 }
 
-# Threshold analysis. Ranges are the central 95% of sampled values
-threshold <- function(psa, outcome, param, lo = 0.025, hi = 0.975) {
-  d <- psa$diag_RMg[, outcome] - psa$diag_PCR[, outcome]
-  x <- psa$params[, param]
-  fit <- mgcv::gam(d ~ s(x, k = 5), data = data.frame(d = d, x = x))
-  rg <- unname(quantile(x, c(lo, hi)))
-  pred <- function(z) as.numeric(predict(fit, newdata = data.frame(x = z)))
-  cross <- if (pred(rg[1]) * pred(rg[2]) < 0)
-    tryCatch(uniroot(pred, rg)$root, error = function(e) NA_real_) else NA_real_
-  data.frame(outcome = outcome, parameter = param,
-             range_lo = round(rg[1], 3), range_hi = round(rg[2], 3),
-             diff_at_lo = round(pred(rg[1])), diff_at_hi = round(pred(rg[2])),
-             crossing = ifelse(is.na(cross), NA, round(cross, 3)),
-             mean_diff = round(mean(d), 1),
-             mcse_mean_diff = round(sd(d) / sqrt(length(d)), 2), row.names = NULL)
-}
+q_summary <- function(v) c(mean = mean(v), q025 = unname(quantile(v, 0.025)),
+                           q975 = unname(quantile(v, 0.975)))
 
-q3 <- function(v) c(mean = round(mean(v), 1),
-                    q025 = unname(quantile(v, 0.025)),
-                    q975 = unname(quantile(v, 0.975)))
+# Algebraic break-even values. Since prevalence is shared, it scales the
+# differences but cannot change their sign for 0 < prevalence < 1.
+threshold_summary <- function(psa, scenario_name) {
+  pcr_se <- psa$params[, "PCR_sensitivity"]
+  pcr_sp <- psa$params[, "PCR_specificity"]
+  data.frame(
+    scenario = scenario_name,
+    outcome = c("TP", "FP", "FP"),
+    parameter = c("RMg_sensitivity", "RMg_specificity", "prevalence_p"),
+    break_even = c(mean(pcr_se), mean(pcr_sp), NA_real_),
+    threshold_q025 = c(quantile(pcr_se, 0.025), quantile(pcr_sp, 0.025), NA_real_),
+    threshold_q975 = c(quantile(pcr_se, 0.975), quantile(pcr_sp, 0.975), NA_real_),
+    interpretation = c("RMg sensitivity equals PCR sensitivity",
+                       "RMg specificity equals PCR specificity",
+                       "No interior prevalence threshold; shared prevalence only scales differences"),
+    row.names = NULL
+  )
+}
 
 # ---------------------------------------------------------------- run
+res <- list()
+t_base <- t_diag <- t_abx <- t_var <- t_sd <- t_thr <- t_superiority <- NULL
 
-res <- list(); t_base <- t_diag <- t_abx <- t_var <- t_sd <- t_thr <- NULL
+o_summary <- function(m, scenario, arm) {
+  z <- t(apply(m, 2, q_summary))
+  data.frame(scenario = scenario, arm = arm, outcome = rownames(z), z,
+             row.names = NULL, check.names = FALSE)
+}
 
 for (s in names(SCENARIOS)) {
-  pf  <- read.csv(file.path(DIR, SCENARIOS[[s]]), stringsAsFactors = FALSE)
+  pf <- read.csv(file.path(DIR, SCENARIOS[[s]]), stringsAsFactors = FALSE)
+  validate_params(pf, s)
   val <- function(k) as.numeric(pf$base_value[pf$parameter == k])
 
   cat("\n==================== SCENARIO:", s, "====================\n")
-  cat("-- Deterministic expected counts, from the params sheet base values --\n")
   det <- rbind(
     RMg = expected_diag_counts(N_PATIENTS, val("prevalence_p"),
                                val("RMg_sensitivity"), val("RMg_specificity")),
     PCR = expected_diag_counts(N_PATIENTS, val("prevalence_p"),
                                val("PCR_sensitivity"), val("PCR_specificity")))
+  cat("-- Deterministic expected counts per 10,000 --\n")
   print(round(det))
 
   psa <- run_psa(pf)
   res[[s]] <- psa
-
-  summ <- rbind(
-    data.frame(scenario = s, arm = "RMg", outcome = colnames(psa$diag_RMg),
-               t(apply(psa$diag_RMg, 2, q3)), row.names = NULL),
-    data.frame(scenario = s, arm = "PCR", outcome = colnames(psa$diag_PCR),
-               t(apply(psa$diag_PCR, 2, q3)), row.names = NULL))
-  cat("\n-- Probabilistic diagnostic outcomes per 10,000 --\n")
+  summ <- rbind(o_summary(psa$diag_RMg, s, "RMg"),
+                o_summary(psa$diag_PCR, s, "PCR"))
+  cat("\n-- Probabilistic diagnostic outcomes per 10,000 (simulated counts) --\n")
   print(summ, digits = 5)
   t_diag <- rbind(t_diag, summ)
   if (s == "culture") t_base <- summ
 
-  abx <- rbind(
-    data.frame(scenario = s, arm = "RMg", outcome = colnames(psa$abx_RMg),
-               t(apply(psa$abx_RMg, 2, q3)), row.names = NULL),
-    data.frame(scenario = s, arm = "PCR", outcome = colnames(psa$abx_PCR),
-               t(apply(psa$abx_PCR, 2, q3)), row.names = NULL))
+  abx <- rbind(o_summary(psa$abx_RMg, s, "RMg"),
+               o_summary(psa$abx_PCR, s, "PCR"))
   cat("\n-- Antimicrobial prescribing outcomes per 10,000 --\n")
   print(abx, digits = 5)
   t_abx <- rbind(t_abx, abx)
@@ -171,43 +198,41 @@ for (s in names(SCENARIOS)) {
   dec <- do.call(rbind, lapply(c("TP", "FP"), function(o)
     do.call(rbind, lapply(c("RMg", "PCR"), function(a) decompose(psa, o, a)))))
   dec <- cbind(scenario = s, dec)
-  cat("\n-- Variance decomposition and SD reduction --\n")
+  cat("\n-- Parameter sensitivity using expected counts --\n")
   print(dec, row.names = FALSE)
   t_var <- rbind(t_var, dec)
-  t_sd  <- rbind(t_sd, dec[dec$outcome == "FP", ])
+  t_sd <- rbind(t_sd, dec[dec$outcome == "FP", , drop = FALSE])
 
-  thr <- rbind(threshold(psa, "FP", "RMg_specificity"),
-               threshold(psa, "FP", "prevalence_p"),
-               threshold(psa, "TP", "RMg_sensitivity"))
-  thr <- cbind(scenario = s, thr)
-  cat("\n-- Threshold analysis (central 95% of sampled values) --\n")
-  print(thr, row.names = FALSE)
+  thr <- threshold_summary(psa, s)
   t_thr <- rbind(t_thr, thr)
+  superiority <- data.frame(
+    scenario = s,
+    probability_RMg_sensitivity_higher = mean(psa$params[, "RMg_sensitivity"] > psa$params[, "PCR_sensitivity"]),
+    probability_RMg_specificity_higher = mean(psa$params[, "RMg_specificity"] > psa$params[, "PCR_specificity"]),
+    row.names = NULL)
+  t_superiority <- rbind(t_superiority, superiority)
+  cat("\n-- Algebraic break-even values --\n")
+  print(thr, row.names = FALSE)
+  cat("\n-- Probability RMg metric exceeds PCR --\n")
+  print(superiority, row.names = FALSE)
 }
 
-# ---------------------------------------------------------------- write
+write.csv(t_base,       "diagnostics_base_case.csv", row.names = FALSE)
+write.csv(t_diag,       "diagnostics_all_scenarios.csv", row.names = FALSE)
+write.csv(t_abx,        "antimicrobial_outcomes.csv", row.names = FALSE)
+write.csv(t_var,        "variance_decomposition_expected_counts.csv", row.names = FALSE)
+write.csv(t_sd,         "sd_reduction_false_positives_expected_counts.csv", row.names = FALSE)
+write.csv(t_thr,        "threshold_analysis_algebraic.csv", row.names = FALSE)
+write.csv(t_superiority,"probability_superiority.csv", row.names = FALSE)
+saveRDS(res, "scenario_psa_updated.rds")
 
-write.csv(t_base, "diagnostics_base_case.csv",          row.names = FALSE)
-write.csv(t_diag, "diagnostics_all_scenarios.csv",      row.names = FALSE)
-write.csv(t_abx,  "antimicrobial_outcomes.csv",         row.names = FALSE)
-write.csv(t_var,  "variance_decomposition.csv",         row.names = FALSE)
-write.csv(t_sd,   "sd_reduction_false_positives.csv",   row.names = FALSE)
-write.csv(t_thr,  "threshold_analysis.csv",             row.names = FALSE)
-saveRDS(res, "scenario_psa.rds")
-
-# Antimicrobial parameters are identical across the three sheets 
 abx_same <- all(sapply(names(res)[-1], function(s)
   isTRUE(all.equal(res[[s]]$abx_RMg, res[[1]]$abx_RMg)) &&
   isTRUE(all.equal(res[[s]]$abx_PCR, res[[1]]$abx_PCR))))
 cat("\n-- Antimicrobial outcomes identical across scenarios:", abx_same, "--\n")
-
-cat("\n-- Monte Carlo error on the RMg - PCR false positive difference --\n")
+cat("\n-- Monte Carlo error on RMg - PCR false-positive difference --\n")
 for (s in names(res)) {
   d <- res[[s]]$diag_RMg[, "FP"] - res[[s]]$diag_PCR[, "FP"]
   cat(sprintf("  %-12s mean %+8.1f   MCSE %.2f\n", s, mean(d), sd(d) / sqrt(length(d))))
 }
-
-
-
 cat("\n=== END ===\n")
-
